@@ -349,11 +349,38 @@ try {
     ConvertTo-AsciiVba -SourcePath $basPath -TargetPath $asciiBas
     Write-Log "ASCII module written"
 
-    $wb = $excel.Workbooks.Add()
+    # When Excel is busy (open dialog, cell being edited, activation / sign-in window) PowerShell turns
+    # the rejected COM call into $null, which then fails as "method on a null value". Wait instead.
+    # No helper function here on purpose: returning a COM collection from a function would unroll it.
+    $wb = $null
+    for ($i = 1; $i -le 60; $i++) {
+        $books = $null
+        try { $books = $excel.Workbooks } catch { $books = $null }
+        if ($null -ne $books) {
+            try { $wb = $books.Add() } catch { Write-Log "Workbooks.Add attempt ${i}: $($_.Exception.Message)" }
+        }
+        if ($null -ne $wb) { Write-Log "Excel ready after $i attempt(s), own=$excelOwn"; break }
+        if ($i -eq 15 -and $excelOwn) {
+            # something is probably waiting for a click: show Excel so the user can see it
+            try { $excel.Visible = $true } catch {}
+            Write-Log "Excel not responding, showing its window"
+        }
+        Start-Sleep -Milliseconds 1000
+    }
+    if ($null -eq $wb) { throw "EXCEL_BUSY" }
+
     $vbp = $null
     try { $vbp = $wb.VBProject } catch { $vbp = $null }
     if ($null -eq $vbp) { throw "VBA_ACCESS_DENIED" }
-    $vbp.VBComponents.Import($asciiBas) | Out-Null
+
+    $components = $null
+    for ($i = 1; $i -le 20; $i++) {
+        try { $components = $vbp.VBComponents } catch { $components = $null }
+        if ($null -ne $components) { break }
+        Start-Sleep -Milliseconds 750
+    }
+    if ($null -eq $components) { Write-Log "VBComponents is null"; throw "VBA_ACCESS_DENIED" }
+    $components.Import($asciiBas) | Out-Null
     Write-Log "VBA module imported"
     Remove-Item $asciiBas -Force -ErrorAction SilentlyContinue
     $wb.IsAddin = $true
@@ -384,6 +411,9 @@ finally {
 if ($buildError) {
     if ($buildError -eq "EXCEL_NOT_FOUND") {
         Fail "Не найден Microsoft Excel (возможно, его подменяет WPS Office). Откройте Microsoft Excel, оставьте его запущенным и повторите установку."
+    }
+    if ($buildError -eq "EXCEL_BUSY") {
+        Fail "Excel не отвечает на команды. Закройте все окна Excel и его диалоги (активация, вход в учётную запись, восстановление файлов), завершите ввод в ячейке и повторите установку. Excel без активированной лицензии тоже не принимает команды."
     }
     if ($buildError -eq "VBA_ACCESS_DENIED" -or $buildError -match "VBProject|Programmatic|программн") {
         Fail "Excel не разрешил программе собрать надстройку. Откройте Excel: Файл -> Параметры -> Центр управления безопасностью -> Параметры центра управления безопасностью -> Параметры макросов -> включите «Доверять доступ к объектной модели проектов VBA», затем повторите установку. (Если параметр недоступен, его запретил администратор.)"
